@@ -14,14 +14,17 @@ export const api = {
     }),
   deleteScene: (name) => req(`/scenes/${name}`, { method: 'DELETE' }),
   rerenderScene: (name) => req(`/scenes/${name}/render`, { method: 'POST' }),
+  cancelScene: (name) => req(`/scenes/${name}/cancel`, { method: 'POST' }),
 
-  getSequence: () => req('/sequence'),
-  setSequence: (scenes) =>
-    req('/sequence', {
-      method: 'POST',
+  listSequences: () => req('/sequences'),
+  setSequence: (name, scenes) =>
+    req(`/sequences/${name}`, {
+      method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ scenes }),
     }),
+  deleteSequence: (name) => req(`/sequences/${name}`, { method: 'DELETE' }),
+  playSequence: (name) => req(`/sequences/${name}/play`, { method: 'POST' }),
 
   listMerges: () => req('/merges'),
 
@@ -42,4 +45,5 @@ export const api = {
   videoUrl: (name, updatedAt) => `/scenes/${name}/video?t=${updatedAt}`,
   thumbnailUrl: (name, updatedAt) => `/scenes/${name}/thumbnail?t=${updatedAt}`,
   mergeVideoUrl: (name, updatedAt) => `/merges/${name}/video?t=${updatedAt}`,
+  sequencePreviewUrl: (name, updatedAt) => `/sequences/${name}/preview_video?t=${updatedAt}`,
 };

@@ -56,6 +56,27 @@ def list_merges() -> list[dict]:
     return out
 
 
+def concat_clips(clips: list[Path], out_path: Path) -> None:
+    """Stream-copy concat (no re-encode, so it's fast — sub-second even for
+    several clips) of already-rendered scene videos into one file at
+    `out_path`. Raises RuntimeError with ffmpeg's stderr on failure. Shared by
+    merge_scenes (permanent, named "Merged Outputs") and
+    sequence_manager.render_preview (ephemeral, re-rendered on every Play
+    click) — same mechanism, different lifecycle/visibility."""
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+        for clip in clips:
+            f.write(f"file '{clip.resolve()}'\n")
+        filelist = f.name
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(
+        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", filelist, "-c", "copy", str(out_path)],
+        capture_output=True, text=True, timeout=120,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr[-4000:])
+
+
 def merge_scenes(names: list[str], output_name: str) -> Path:
     _write_status(output_name, state="rendering", scenes=names, error=None)
 
@@ -71,24 +92,13 @@ def merge_scenes(names: list[str], output_name: str) -> Path:
         raise ValueError(err)
 
     clips = [scene_manager.scene_dir(n) / "render.mp4" for n in names]
+    out_path = merge_dir(output_name) / "render.mp4"
 
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
-        for clip in clips:
-            f.write(f"file '{clip.resolve()}'\n")
-        filelist = f.name
-
-    out_dir = merge_dir(output_name)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / "render.mp4"
-
-    result = subprocess.run(
-        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", filelist, "-c", "copy", str(out_path)],
-        capture_output=True, text=True, timeout=120,
-    )
-    if result.returncode != 0:
-        err = result.stderr[-4000:]
-        _write_status(output_name, state="error", error=err)
-        raise RuntimeError(err)
+    try:
+        concat_clips(clips, out_path)
+    except RuntimeError as e:
+        _write_status(output_name, state="error", error=str(e))
+        raise
 
     _write_status(output_name, state="done", error=None)
     return out_path

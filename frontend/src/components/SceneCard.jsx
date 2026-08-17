@@ -1,4 +1,7 @@
+import { useState } from 'react';
 import { api } from '../api';
+import ConfirmModal from './ConfirmModal';
+import SequencePicker from './SequencePicker';
 
 function fmtTime(t) {
   return t ? new Date(t * 1000).toLocaleTimeString() : '';
@@ -7,35 +10,20 @@ function fmtTime(t) {
 export default function SceneCard({
   scene,
   locked,
-  dragOver,
+  sequences,
   onClick,
   onDelete,
   onRerender,
-  onDragStart,
-  onDragEnd,
-  onDragOver,
-  onDragLeave,
-  onDrop,
+  onCancel,
+  onAddToSequence,
 }) {
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [pickingSequence, setPickingSequence] = useState(false);
   const label = scene.stale ? 'stale' : scene.state;
+  const active = scene.state === 'generating' || scene.state === 'rendering';
 
   return (
-    <div
-      className={`card${locked ? ' locked' : ''}${dragOver ? ' dragover' : ''}`}
-      draggable
-      onClick={onClick}
-      onDragStart={onDragStart}
-      onDragEnd={onDragEnd}
-      onDragOver={(e) => {
-        e.preventDefault();
-        onDragOver();
-      }}
-      onDragLeave={onDragLeave}
-      onDrop={(e) => {
-        e.preventDefault();
-        onDrop();
-      }}
-    >
+    <div className={`card${locked ? ' locked' : ''}`} onClick={onClick}>
       <div className="thumb">
         {scene.state === 'done' ? (
           <video
@@ -58,26 +46,69 @@ export default function SceneCard({
         <div className="card-meta">updated {fmtTime(scene.updated_at)}</div>
         {scene.state === 'error' && scene.error && <pre className="err">{scene.error}</pre>}
         <div className="card-actions">
-          <button
-            className="secondary"
-            onClick={(e) => {
-              e.stopPropagation();
-              onRerender();
-            }}
-          >
-            Re-render
-          </button>
-          <button
-            className="secondary"
-            onClick={(e) => {
-              e.stopPropagation();
-              if (confirm(`Delete scene '${scene.name}'?`)) onDelete();
-            }}
-          >
-            Delete
-          </button>
+          {active ? (
+            <button
+              className="danger"
+              onClick={(e) => {
+                e.stopPropagation();
+                onCancel();
+              }}
+            >
+              Stop
+            </button>
+          ) : (
+            <>
+              <button
+                className="secondary"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRerender();
+                }}
+              >
+                Re-render
+              </button>
+              <button
+                className="secondary"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setConfirmingDelete(true);
+                }}
+              >
+                Delete
+              </button>
+              <button
+                className="secondary"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setPickingSequence(true);
+                }}
+              >
+                + Sequence
+              </button>
+            </>
+          )}
         </div>
       </div>
+      {pickingSequence && (
+        <SequencePicker
+          sequences={sequences}
+          onCancel={() => setPickingSequence(false)}
+          onPick={(sequenceName) => {
+            setPickingSequence(false);
+            onAddToSequence(sequenceName);
+          }}
+        />
+      )}
+      {confirmingDelete && (
+        <ConfirmModal
+          message={`Delete scene '${scene.name}'?`}
+          onCancel={() => setConfirmingDelete(false)}
+          onConfirm={() => {
+            setConfirmingDelete(false);
+            onDelete();
+          }}
+        />
+      )}
     </div>
   );
 }

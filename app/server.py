@@ -12,7 +12,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from pydantic import BaseModel
 
-from . import agents, deep_agent_tools, merge, scene_manager, sequence_manager
+from . import agents, claude_cli_llm, deep_agent_tools, merge, scene_manager, sequence_manager
 
 app = FastAPI(title="Manim Deep Agent")
 
@@ -30,6 +30,14 @@ app.add_middleware(
 def _reconcile_on_startup() -> None:
     scene_manager.reconcile_interrupted()
     merge.reconcile_interrupted()
+
+
+@app.on_event("shutdown")
+def _kill_claude_cli_subprocesses_on_shutdown() -> None:
+    # Mirrors the startup reconciliation hook above: guarantees no `claude`
+    # child process (LLM_PROVIDER=claude_cli) outlives the app, even if a
+    # call is still in flight when the server shuts down.
+    claude_cli_llm.kill_all_processes()
 
 NAME_RE = re.compile(r"^[a-z0-9_-]+$")
 
@@ -97,8 +105,14 @@ def get_scene(name: str):
 @app.delete("/scenes/{name}")
 def delete_scene(name: str):
     _validate_name(name)
-    if not scene_manager.scene_exists(name):
+    if not scene_manager.scene_dir_exists(name):
         raise HTTPException(404, "scene not found")
+    # Deleting a scene that's still generating/rendering would rmtree its folder
+    # out from under the background task still writing to it — request_cancel()
+    # first (killing any live manim subprocess) so it stops before we remove it.
+    status = scene_manager.read_status(name)
+    if status.get("state") in ("generating", "rendering"):
+        scene_manager.request_cancel(name)
     scene_manager.delete_scene(name)
     return {"deleted": name}
 
@@ -110,6 +124,16 @@ def rerender_scene(name: str, background_tasks: BackgroundTasks):
         raise HTTPException(404, "scene not found")
     background_tasks.add_task(_run_render, name)
     return {"name": name, "state": "queued"}
+
+
+@app.post("/scenes/{name}/cancel")
+def cancel_scene(name: str):
+    _validate_name(name)
+    status = scene_manager.read_status(name)
+    if status.get("state") not in ("generating", "rendering"):
+        raise HTTPException(400, "scene is not currently generating or rendering")
+    scene_manager.request_cancel(name)
+    return {"name": name, "state": status["state"], "cancel_requested": True}
 
 
 @app.get("/scenes/{name}/video")
@@ -139,20 +163,54 @@ def get_scene_thumbnail(name: str):
     return FileResponse(thumb, media_type="image/jpeg")
 
 
-# --- sequence ---------------------------------------------------------------
+# --- sequences (named, ordered scene groupings) -----------------------------
 
-@app.get("/sequence")
-def get_sequence():
-    return {"order": sequence_manager.get_sequence()}
+@app.get("/sequences")
+def list_sequences():
+    return sequence_manager.list_sequences()
 
 
-@app.post("/sequence")
-def set_sequence(req: SequenceRequest):
+@app.put("/sequences/{name}")
+def put_sequence(name: str, req: SequenceRequest):
+    _validate_name(name)
     try:
-        sequence_manager.set_sequence(req.scenes)
+        sequence_manager.set_sequence(name, req.scenes)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    return {"order": req.scenes}
+    return {"name": name, "scenes": req.scenes}
+
+
+@app.delete("/sequences/{name}")
+def delete_sequence(name: str):
+    _validate_name(name)
+    sequence_manager.delete_sequence(name)
+    return {"deleted": name}
+
+
+@app.post("/sequences/{name}/play")
+def play_sequence(name: str):
+    """Render (always fresh — see sequence_manager.render_preview) a gapless
+    concatenation of this sequence's scenes for the UI's Play button, and
+    return the video URL + its mtime for cache-busting."""
+    _validate_name(name)
+    try:
+        path = sequence_manager.render_preview(name)
+    except KeyError:
+        raise HTTPException(404, "sequence not found")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except RuntimeError as e:
+        raise HTTPException(500, str(e))
+    return {"updated_at": path.stat().st_mtime}
+
+
+@app.get("/sequences/{name}/preview_video")
+def get_sequence_preview_video(name: str):
+    _validate_name(name)
+    path = sequence_manager.PREVIEWS_DIR / name / "render.mp4"
+    if not path.exists():
+        raise HTTPException(404, "no preview rendered yet — call POST .../play first")
+    return FileResponse(path, media_type="video/mp4")
 
 
 # --- merges ---------------------------------------------------------------
@@ -181,10 +239,20 @@ _CHAT_SYSTEM_PROMPT = """You manage Manim animation scenes for a user through co
 
 Scenes live under project/scenes/{name}/ as independent, self-contained units — every
 scene is generated from a natural-language description, rendered to video, and can be
-edited, re-rendered, deleted, reordered (via the sequence), or merged with other scenes.
+edited, re-rendered, or deleted.
+
+Sequences are named, ordered groupings of existing scenes — e.g. "trig_functions_demo"
+containing [trig_sine, trig_cosine, trig_tangent] in that order. A scene can belong to
+any number of sequences (or none). The UI shows each sequence as its own visual group
+with a single Play button that plays its scenes back-to-back with no gap, and lets the
+user freely add/remove/reorder scenes within it by hand — sequences are a first-class,
+user-editable grouping, not just an internal ordering detail. Separately, merge_scenes
+bakes scenes into one permanent standalone video file ("Merged Outputs") — use that only
+when the user explicitly asks to merge/export, never as a substitute for set_sequence.
 
 Tools available: list_scenes, read_scene, create_scene, edit_scene, render_scene,
-delete_scene, get_sequence, set_sequence, merge_scenes, declare_plan, task.
+delete_scene, list_sequences, set_sequence, delete_sequence, merge_scenes, declare_plan,
+task.
 
 Guidelines:
 - Always call list_scenes first if you're not sure a scene name the user mentioned
@@ -215,11 +283,16 @@ Multi-scene plans (parallel generation):
      job.
   3. Each task() call returns once that scene's sub-agent reports its final state.
      Once every scene named in the plan has reached a terminal state (done or error),
-     call set_sequence with the plan's scene names (in a sensible play order) to
-     arrange them in the sequence. Do NOT call merge_scenes as part of this — merging
-     into a single video stays a separate, explicit action the user must ask for later.
+     call set_sequence(name=<a short, descriptive lowercase_with_underscores slug for
+     this group — invent one from what the user asked for>, scenes=<the plan's scene
+     names, in a sensible play order>) to group them into one named, playable sequence.
+     Do NOT call merge_scenes as part of this — merging into a permanent standalone
+     video stays a separate, explicit action the user must ask for later.
   4. Report back to the user which scenes succeeded, which failed (with their error
-     messages), and that they've been sequenced.
+     messages), and the name of the sequence they were grouped into.
+- The same applies outside a multi-scene plan too: whenever a request implies a named,
+  playable grouping ("sequence these into...", "make a playlist of...", "group X and Y
+  as..."), use set_sequence with a descriptive name rather than leaving scenes ungrouped.
 - delete_scene requires human approval before it runs. If it comes back rejected, that
   means the user deliberately said no — do NOT immediately retry the same delete. Stop,
   tell the user plainly that you didn't delete it because they declined (include their

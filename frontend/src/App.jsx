@@ -1,29 +1,28 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import SceneGrid from './components/SceneGrid';
+import SequenceGroup from './components/SequenceGroup';
 import MergeGrid from './components/MergeGrid';
-import NewSceneForm from './components/NewSceneForm';
 import ChatPanel from './components/ChatPanel';
-import SequencePlayer from './components/SequencePlayer';
 import './App.css';
 
 export default function App() {
   const [scenes, setScenes] = useState([]);
   const [merges, setMerges] = useState([]);
-  const [sequence, setSequenceState] = useState([]);
+  const [sequences, setSequences] = useState([]);
   const [lockedScene, setLockedScene] = useState(null);
   const [playingSequence, setPlayingSequence] = useState(null);
   const pollTimeout = useRef(null);
 
   const poll = useCallback(async () => {
-    const [scenesData, mergesData, sequenceData] = await Promise.all([
+    const [scenesData, mergesData, sequencesData] = await Promise.all([
       api.listScenes(),
       api.listMerges(),
-      api.getSequence(),
+      api.listSequences(),
     ]);
     setScenes(scenesData);
     setMerges(mergesData);
-    setSequenceState(sequenceData.order);
+    setSequences(sequencesData);
 
     const anyActive = [...scenesData, ...mergesData].some(
       (s) => s.state === 'generating' || s.state === 'rendering'
@@ -37,11 +36,6 @@ export default function App() {
     return () => clearTimeout(pollTimeout.current);
   }, [poll]);
 
-  async function handleCreate(name, description) {
-    await api.createScene(name, description);
-    poll();
-  }
-
   async function handleDelete(name) {
     await api.deleteScene(name);
     if (lockedScene === name) setLockedScene(null);
@@ -53,45 +47,97 @@ export default function App() {
     poll();
   }
 
-  async function handleReorder(newOrder) {
-    setSequenceState(newOrder); // optimistic
-    await api.setSequence(newOrder);
+  async function handleCancel(name) {
+    await api.cancelScene(name);
+    poll();
   }
+
+  async function handleAddToSequence(sceneName, sequenceName) {
+    const existing = sequences.find((s) => s.name === sequenceName);
+    const current = existing ? existing.scenes : [];
+    if (current.includes(sceneName)) return;
+    await api.setSequence(sequenceName, [...current, sceneName]);
+    poll();
+  }
+
+  async function handleReorderSequence(sequenceName, newOrder) {
+    setSequences((prev) => prev.map((s) => (s.name === sequenceName ? { ...s, scenes: newOrder } : s))); // optimistic
+    await api.setSequence(sequenceName, newOrder);
+  }
+
+  async function handleRemoveFromSequence(sequenceName, sceneName) {
+    const existing = sequences.find((s) => s.name === sequenceName);
+    if (!existing) return;
+    await api.setSequence(sequenceName, existing.scenes.filter((n) => n !== sceneName));
+    poll();
+  }
+
+  async function handleDeleteSequence(sequenceName) {
+    await api.deleteSequence(sequenceName);
+    poll();
+  }
+
+  async function handlePlaySequence(sequenceName) {
+    const { updated_at } = await api.playSequence(sequenceName);
+    setPlayingSequence({ name: sequenceName, updatedAt: updated_at });
+  }
+
+  const scenesByName = new Map(scenes.map((s) => [s.name, s]));
+  const groupedNames = new Set(sequences.flatMap((s) => s.scenes));
+  const ungroupedScenes = scenes.filter((s) => !groupedNames.has(s.name));
 
   return (
     <div className="layout">
       <main className="main">
         <h1>Manim Deep Agent</h1>
         <div className="sub">
-          Describe a scene, drag cards to reorder the sequence, click a card to lock chat to it.
+          Use the chat to create scenes. Group scenes into a sequence (via chat, or the "+ Sequence"
+          button on a card) to play them back-to-back with no gap.
         </div>
 
-        <NewSceneForm onCreate={handleCreate} />
-
-        <h2>
-          Scenes{' '}
-          {sequence.length > 0 && (
-            <span className="empty">
-              ({sequence.join(' → ')}){' '}
-              <button className="secondary" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => setPlayingSequence(sequence)}>
-                ▶ Play sequence
-              </button>
-            </span>
-          )}
-        </h2>
-
         {playingSequence && (
-          <SequencePlayer names={playingSequence} onDone={() => setPlayingSequence(null)} />
+          <div className="player-overlay">
+            <div className="card-meta">Playing: {playingSequence.name}</div>
+            <video
+              autoPlay
+              controls
+              src={api.sequencePreviewUrl(playingSequence.name, playingSequence.updatedAt)}
+            />
+            <button className="secondary" style={{ marginTop: 8 }} onClick={() => setPlayingSequence(null)}>
+              Close
+            </button>
+          </div>
         )}
 
+        {sequences.length > 0 && (
+          <>
+            <h2>Sequences</h2>
+            {sequences.map((sequence) => (
+              <SequenceGroup
+                key={sequence.name}
+                sequence={sequence}
+                scenesByName={scenesByName}
+                lockedScene={lockedScene}
+                onLock={setLockedScene}
+                onReorder={(newOrder) => handleReorderSequence(sequence.name, newOrder)}
+                onRemoveScene={(sceneName) => handleRemoveFromSequence(sequence.name, sceneName)}
+                onDelete={() => handleDeleteSequence(sequence.name)}
+                onPlay={() => handlePlaySequence(sequence.name)}
+              />
+            ))}
+          </>
+        )}
+
+        <h2>{sequences.length > 0 ? 'Ungrouped Scenes' : 'Scenes'}</h2>
         <SceneGrid
-          scenes={scenes}
-          order={sequence}
+          scenes={ungroupedScenes}
+          sequences={sequences}
           lockedScene={lockedScene}
           onLock={setLockedScene}
-          onReorder={handleReorder}
           onDelete={handleDelete}
           onRerender={handleRerender}
+          onCancel={handleCancel}
+          onAddToSequence={handleAddToSequence}
         />
 
         <h2>Merged Outputs</h2>

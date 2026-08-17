@@ -77,17 +77,29 @@ def delete_scene(name: str) -> str:
 
 
 @tool
-def get_sequence() -> list[str]:
-    """Get the current play order (project/sequence.json), independent of scene
-    creation order."""
-    return sequence_manager.get_sequence()
+def list_sequences() -> list[dict]:
+    """List all named sequences (ordered scene groupings), each as
+    {"name": ..., "scenes": [...]}. A scene can appear in zero, one, or several
+    sequences."""
+    return sequence_manager.list_sequences()
 
 
 @tool
-def set_sequence(names: list[str]) -> list[str]:
-    """Set the play order to exactly this list of existing scene names, in order."""
-    sequence_manager.set_sequence(names)
-    return names
+def set_sequence(name: str, scenes: list[str]) -> dict:
+    """Create a new named sequence, or replace an existing one's scene list/order
+    entirely, from existing scene names. `name` is a lowercase_with_underscores slug
+    — pick something descriptive of what the group is (e.g. "trig_functions_demo").
+    The UI shows each sequence as its own group with a Play button that plays its
+    scenes back-to-back with no gap."""
+    sequence_manager.set_sequence(name, scenes)
+    return {"name": name, "scenes": scenes}
+
+
+@tool
+def delete_sequence(name: str) -> str:
+    """Delete a named sequence grouping. Does not delete the scenes themselves."""
+    sequence_manager.delete_sequence(name)
+    return f"deleted sequence {name!r}"
 
 
 class PlannedScene(BaseModel):
@@ -133,8 +145,9 @@ ALL_TOOLS = [
     edit_scene,
     render_scene,
     delete_scene,
-    get_sequence,
+    list_sequences,
     set_sequence,
+    delete_sequence,
     merge_scenes,
     declare_plan,
 ]

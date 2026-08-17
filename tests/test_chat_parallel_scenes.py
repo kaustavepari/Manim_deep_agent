@@ -24,11 +24,11 @@ client = TestClient(server.app)
 
 
 @pytest.fixture(autouse=True)
-def _restore_sequence_file():
+def _restore_sequences_file():
     """Both tests call/trigger set_sequence, which overwrites the real
-    project/sequence.json. Snapshot and restore it so running these tests
-    doesn't leave the repo's actual sequence pointing at deleted test scenes."""
-    path = scene_manager.SEQUENCE_FILE
+    project/sequences.json. Snapshot and restore it so running these tests
+    doesn't leave the repo's actual sequences pointing at deleted test scenes."""
+    path = sequence_manager.SEQUENCES_FILE
     original = path.read_text() if path.exists() else None
     try:
         yield
@@ -148,9 +148,12 @@ def test_multi_scene_prompt_declares_plan_and_dispatches_in_parallel():
             status = scene_manager.read_status(name)
             assert status.get("state") in TERMINAL_STATES, f"{name} not terminal: {status}"
 
-        # 4. sequence.json updated to include them.
-        sequence = sequence_manager.get_sequence()
-        assert {a, b, c} <= set(sequence)
+        # 4. the three scenes were grouped into a named sequence together (the
+        #    model invents the sequence's name itself, so check by membership
+        #    across all sequences rather than a known name).
+        sequences = sequence_manager.list_sequences()
+        all_sequenced = {n for seq in sequences for n in seq["scenes"]}
+        assert {a, b, c} <= all_sequenced, f"not all planned scenes ended up in a sequence: {sequences}"
 
         # 5. merge_scenes never invoked.
         assert not any(s["type"] == "tool_call" and s["tool"] == "merge_scenes" for s in steps)
