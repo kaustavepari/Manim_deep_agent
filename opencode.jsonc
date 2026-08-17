@@ -1,0 +1,24 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "agent": {
+    "generate": {
+      "mode": "primary",
+      "model": "opencode/deepseek-v4-flash-free",
+      "prompt": "You are a text/code generation engine invoked programmatically by an external orchestrator. You have no tools. Respond with exactly what was asked for and nothing else — no preamble, no explanation, no markdown fences unless explicitly requested.",
+      "tools": {
+        "read": false,
+        "write": false,
+        "edit": false,
+        "bash": false,
+        "grep": false,
+        "glob": false,
+        "list": false,
+        "webfetch": false,
+        "patch": false,
+        "todoread": false,
+        "todowrite": false,
+        "task": false
+      }
+    }
+  }
+}

@@ -1,0 +1,27 @@
+# --- Python ---
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# --- Node / frontend ---
+frontend/node_modules/
+frontend/dist/
+frontend/dist-ssr/
+frontend/*.local
+
+# --- App runtime data ---
+# project/ is generated at runtime (scene sources, renders, thumbnails,
+# status files, merged videos). The app creates every folder under it on
+# demand (see app/scene_manager.py, app/merge.py, app/sequence_manager.py),
+# so none of it needs to ship in the repo — only the empty top-level
+# directory is kept (via project/.gitkeep) so the expected layout is visible.
+project/*
+!project/.gitkeep
+
+# --- Editor / OS ---
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+*.sw?
