@@ -15,6 +15,7 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -28,6 +29,48 @@ SEQUENCE_FILE = PROJECT_ROOT / "sequence.json"
 SCENE_CLASS_NAME = "GeneratedScene"
 MAX_GENERATION_ATTEMPTS = 3
 MAX_RENDER_FIX_ATTEMPTS = 2
+
+
+class GenerationCancelled(Exception):
+    """Raised internally to unwind a generate/render loop once request_cancel()
+    has been called for that scene name."""
+
+
+# --- cancellation -------------------------------------------------------------
+# Keyed by scene name (not a single global flag) since multiple scenes can be
+# generating concurrently (parallel scene_builder sub-agents). Each public
+# entry point (generate_scene/edit_scene/render_scene) clears its own event at
+# the start, so a stale "cancelled" from a past run of the same name never
+# leaks into a fresh one. Checked cooperatively at attempt/retry boundaries —
+# that's the only place an in-flight LLM call can be interrupted without
+# deeper plumbing — but the `manim` subprocess itself is tracked and killed
+# immediately, since that's the actual long-running, killable part of a render.
+
+_cancel_lock = threading.Lock()
+_cancel_events: dict[str, threading.Event] = {}
+_live_manim_procs: dict[str, subprocess.Popen] = {}
+
+
+def _cancel_event(name: str) -> threading.Event:
+    with _cancel_lock:
+        ev = _cancel_events.get(name)
+        if ev is None:
+            ev = threading.Event()
+            _cancel_events[name] = ev
+        return ev
+
+
+def _check_cancelled(name: str) -> None:
+    if _cancel_event(name).is_set():
+        raise GenerationCancelled(name)
+
+
+def request_cancel(name: str) -> None:
+    """Ask an in-progress generate/render for `name` to stop as soon as possible."""
+    _cancel_event(name).set()
+    proc = _live_manim_procs.get(name)
+    if proc and proc.poll() is None:
+        proc.kill()
 
 _CODEGEN_SYSTEM_PROMPT = """You are a pure text/code generation engine invoked programmatically.
 You have no tools worth using for this task — never call a file, todo, or task tool.
@@ -170,6 +213,16 @@ def scene_exists(name: str) -> bool:
     return (scene_dir(name) / "scene.py").exists()
 
 
+def scene_dir_exists(name: str) -> bool:
+    """True if `name` has a scene folder at all, even one that never got as far
+    as writing scene.py (e.g. interrupted mid-generation) — the broader check
+    `list_scenes()` uses to decide what shows up in the grid. `scene_exists()`
+    stays scene.py-specific for callers (render) that actually need source to
+    operate on; delete doesn't, and needs to work on these half-created folders
+    too so they're never stuck un-deletable."""
+    return scene_dir(name).exists()
+
+
 def reconcile_interrupted() -> list[str]:
     """Background generation/render tasks run as in-process threads — a server
     restart kills them without ever writing an error state, leaving status.json
@@ -206,35 +259,42 @@ def _validate_full(name: str, code: str) -> None:
 def generate_scene(name: str, description: str) -> None:
     """Generate scene.py for `name` from a natural-language description, with
     self-correction: on validation failure, feed the error back and retry."""
+    _cancel_event(name).clear()
     _write_status(name, state="generating", description=description, error=None)
 
     retry_context = ""
     last_error = None
-    for attempt in range(1, MAX_GENERATION_ATTEMPTS + 1):
-        prompt = GENERATION_PROMPT_TEMPLATE.format(
-            description=description, class_name=SCENE_CLASS_NAME, retry_context=retry_context
-        )
-        raw = _generate(prompt)
-        body = _strip_fences(raw)
-        full_source = STYLE_HEADER + body
-        try:
-            _validate_full(name, full_source)
-        except ScopeViolation as e:
-            last_error = str(e)
-            retry_context = f"\nYour previous attempt was rejected: {last_error}\nFix it.\n"
-            continue
-        except SyntaxError as e:
-            last_error = f"syntax error: {e}"
-            retry_context = f"\nYour previous attempt had a syntax error: {last_error}\nFix it.\n"
-            continue
+    try:
+        for attempt in range(1, MAX_GENERATION_ATTEMPTS + 1):
+            _check_cancelled(name)
+            prompt = GENERATION_PROMPT_TEMPLATE.format(
+                description=description, class_name=SCENE_CLASS_NAME, retry_context=retry_context
+            )
+            raw = _generate(prompt)
+            _check_cancelled(name)
+            body = _strip_fences(raw)
+            full_source = STYLE_HEADER + body
+            try:
+                _validate_full(name, full_source)
+            except ScopeViolation as e:
+                last_error = str(e)
+                retry_context = f"\nYour previous attempt was rejected: {last_error}\nFix it.\n"
+                continue
+            except SyntaxError as e:
+                last_error = f"syntax error: {e}"
+                retry_context = f"\nYour previous attempt had a syntax error: {last_error}\nFix it.\n"
+                continue
 
-        scene_dir(name).mkdir(parents=True, exist_ok=True)
-        (scene_dir(name) / "scene.py").write_text(full_source)
-        _write_status(name, state="pending", source_hash=_sha256(full_source), error=None)
-        return
+            scene_dir(name).mkdir(parents=True, exist_ok=True)
+            (scene_dir(name) / "scene.py").write_text(full_source)
+            _write_status(name, state="pending", source_hash=_sha256(full_source), error=None)
+            return
 
-    _write_status(name, state="error", error=f"generation failed after {MAX_GENERATION_ATTEMPTS} attempts: {last_error}")
-    raise ScopeViolation(last_error or "generation failed")
+        _write_status(name, state="error", error=f"generation failed after {MAX_GENERATION_ATTEMPTS} attempts: {last_error}")
+        raise ScopeViolation(last_error or "generation failed")
+    except GenerationCancelled:
+        _write_status(name, state="cancelled", error="cancelled by user")
+        raise
 
 
 def edit_scene(name: str, instruction: str) -> None:
@@ -254,31 +314,38 @@ def edit_scene(name: str, instruction: str) -> None:
     prior_description = read_status(name).get("description") or ""
     new_description = f"{prior_description}\n\nEdit: {instruction}" if prior_description else instruction
 
+    _cancel_event(name).clear()
     _write_status(name, state="generating", description=new_description, error=None)
 
     retry_context = ""
     last_error = None
-    for attempt in range(1, MAX_GENERATION_ATTEMPTS + 1):
-        prompt = EDIT_PROMPT_TEMPLATE.format(
-            current_code=current_code, instruction=instruction,
-            class_name=SCENE_CLASS_NAME, retry_context=retry_context,
-        )
-        raw = _generate(prompt)
-        body = _strip_fences(raw)
-        full_source = body if body.startswith("# --- shared style") else STYLE_HEADER + body
-        try:
-            _validate_full(name, full_source)
-        except (ScopeViolation, SyntaxError) as e:
-            last_error = str(e)
-            retry_context = f"\nYour previous attempt was rejected: {last_error}\nFix it.\n"
-            continue
+    try:
+        for attempt in range(1, MAX_GENERATION_ATTEMPTS + 1):
+            _check_cancelled(name)
+            prompt = EDIT_PROMPT_TEMPLATE.format(
+                current_code=current_code, instruction=instruction,
+                class_name=SCENE_CLASS_NAME, retry_context=retry_context,
+            )
+            raw = _generate(prompt)
+            _check_cancelled(name)
+            body = _strip_fences(raw)
+            full_source = body if body.startswith("# --- shared style") else STYLE_HEADER + body
+            try:
+                _validate_full(name, full_source)
+            except (ScopeViolation, SyntaxError) as e:
+                last_error = str(e)
+                retry_context = f"\nYour previous attempt was rejected: {last_error}\nFix it.\n"
+                continue
 
-        scene_path.write_text(full_source)
-        _write_status(name, state="pending", source_hash=_sha256(full_source), error=None)
-        return
+            scene_path.write_text(full_source)
+            _write_status(name, state="pending", source_hash=_sha256(full_source), error=None)
+            return
 
-    _write_status(name, state="error", error=f"edit failed after {MAX_GENERATION_ATTEMPTS} attempts: {last_error}")
-    raise ScopeViolation(last_error or "edit failed")
+        _write_status(name, state="error", error=f"edit failed after {MAX_GENERATION_ATTEMPTS} attempts: {last_error}")
+        raise ScopeViolation(last_error or "edit failed")
+    except GenerationCancelled:
+        _write_status(name, state="cancelled", error="cancelled by user")
+        raise
 
 
 def edit_and_render(name: str, instruction: str) -> Path:
@@ -294,45 +361,65 @@ def render_scene(name: str) -> Path:
         raise FileNotFoundError(f"no scene.py for scene {name!r}")
 
     code = scene_path.read_text()
+    _cancel_event(name).clear()
     _write_status(name, state="rendering", error=None)
 
     last_error = None
-    for attempt in range(1, MAX_RENDER_FIX_ATTEMPTS + 2):  # first try + N fix attempts
-        result = _run_manim(scene_path, d)
-        if result.returncode == 0:
-            output = _find_rendered_mp4(d)
-            final = d / "render.mp4"
-            shutil.copyfile(output, final)
-            _write_status(name, state="done", rendered_hash=_sha256(code), error=None)
-            return final
+    try:
+        for attempt in range(1, MAX_RENDER_FIX_ATTEMPTS + 2):  # first try + N fix attempts
+            _check_cancelled(name)
+            result = _run_manim(name, scene_path, d)
+            _check_cancelled(name)
+            if result.returncode == 0:
+                output = _find_rendered_mp4(d)
+                final = d / "render.mp4"
+                shutil.copyfile(output, final)
+                _write_status(name, state="done", rendered_hash=_sha256(code), error=None)
+                return final
 
-        last_error = (result.stderr or result.stdout)[-4000:]
-        if attempt > MAX_RENDER_FIX_ATTEMPTS:
-            break
+            last_error = (result.stderr or result.stdout)[-4000:]
+            if attempt > MAX_RENDER_FIX_ATTEMPTS:
+                break
 
-        fix_prompt = RENDER_FIX_TEMPLATE.format(class_name=SCENE_CLASS_NAME, code=code, error=last_error)
-        raw = _generate(fix_prompt)
-        body = _strip_fences(raw)
-        candidate = STYLE_HEADER + body
-        try:
-            _validate_full(name, candidate)
-        except (ScopeViolation, SyntaxError) as e:
-            last_error = f"{last_error}\n(fix attempt also invalid: {e})"
-            continue
-        code = candidate
-        scene_path.write_text(code)
-        _write_status(name, source_hash=_sha256(code))
+            fix_prompt = RENDER_FIX_TEMPLATE.format(class_name=SCENE_CLASS_NAME, code=code, error=last_error)
+            raw = _generate(fix_prompt)
+            _check_cancelled(name)
+            body = _strip_fences(raw)
+            candidate = STYLE_HEADER + body
+            try:
+                _validate_full(name, candidate)
+            except (ScopeViolation, SyntaxError) as e:
+                last_error = f"{last_error}\n(fix attempt also invalid: {e})"
+                continue
+            code = candidate
+            scene_path.write_text(code)
+            _write_status(name, source_hash=_sha256(code))
 
-    _write_status(name, state="error", error=f"render failed after retries: {last_error}")
-    raise RuntimeError(last_error)
+        _write_status(name, state="error", error=f"render failed after retries: {last_error}")
+        raise RuntimeError(last_error)
+    except GenerationCancelled:
+        _write_status(name, state="cancelled", error="cancelled by user")
+        raise
 
 
-def _run_manim(scene_path: Path, workdir: Path) -> subprocess.CompletedProcess:
-    return subprocess.run(
+def _run_manim(name: str, scene_path: Path, workdir: Path) -> subprocess.CompletedProcess:
+    """Runs manim as a tracked, killable subprocess (registered in
+    _live_manim_procs) rather than a plain subprocess.run(), so request_cancel()
+    can kill it immediately instead of waiting out the render."""
+    proc = subprocess.Popen(
         ["manim", "-ql", "--disable_caching", "--media_dir", str(workdir / "media"),
          str(scene_path), SCENE_CLASS_NAME],
-        cwd=workdir, capture_output=True, text=True, timeout=180,
+        cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
+    _live_manim_procs[name] = proc
+    try:
+        stdout, stderr = proc.communicate(timeout=180)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        stdout, stderr = proc.communicate()
+    finally:
+        _live_manim_procs.pop(name, None)
+    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
 
 
 def _find_rendered_mp4(workdir: Path) -> Path:
