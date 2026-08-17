@@ -19,6 +19,9 @@ frontend/*.local
 project/*
 !project/.gitkeep
 
+# --- Local config ---
+.env
+
 # --- Editor / OS ---
 .vscode/*
 !.vscode/extensions.json
