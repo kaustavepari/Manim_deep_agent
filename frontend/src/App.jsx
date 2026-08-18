@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
 import SceneGrid from './components/SceneGrid';
 import SequenceGroup from './components/SequenceGroup';
 import MergeGrid from './components/MergeGrid';
 import ChatPanel from './components/ChatPanel';
+import WorkflowPanel, { deriveWorkflow } from './components/WorkflowPanel';
 import './App.css';
 
 export default function App() {
@@ -12,7 +13,20 @@ export default function App() {
   const [sequences, setSequences] = useState([]);
   const [lockedScene, setLockedScene] = useState(null);
   const [playingSequence, setPlayingSequence] = useState(null);
+  // The last chat job's steps that included a declare_plan — kept around
+  // (not cleared when the job finishes) so the workflow panel persists past
+  // completion, and re-derived below against the live scenes poll so a lane
+  // keeps updating even after the chat job itself has stopped polling.
+  const [planSteps, setPlanSteps] = useState(null);
   const pollTimeout = useRef(null);
+
+  function handleStepsUpdate(steps) {
+    if ((steps || []).some((s) => s.type === 'tool_call' && s.tool === 'declare_plan')) {
+      setPlanSteps(steps);
+    }
+  }
+
+  const workflow = useMemo(() => deriveWorkflow(planSteps, scenes), [planSteps, scenes]);
 
   const poll = useCallback(async () => {
     const [scenesData, mergesData, sequencesData] = await Promise.all([
@@ -95,6 +109,8 @@ export default function App() {
           button on a card) to play them back-to-back with no gap.
         </div>
 
+        <WorkflowPanel workflow={workflow} />
+
         {playingSequence && (
           <div className="player-overlay">
             <div className="card-meta">Playing: {playingSequence.name}</div>
@@ -144,7 +160,13 @@ export default function App() {
         <MergeGrid merges={merges} />
       </main>
 
-      <ChatPanel lockedScene={lockedScene} onUnlock={() => setLockedScene(null)} onResult={poll} scenes={scenes} />
+      <ChatPanel
+        lockedScene={lockedScene}
+        onUnlock={() => setLockedScene(null)}
+        onResult={poll}
+        onStepsUpdate={handleStepsUpdate}
+        scenes={scenes}
+      />
     </div>
   );
 }

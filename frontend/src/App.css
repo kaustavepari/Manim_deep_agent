@@ -106,8 +106,31 @@ h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .05em; color: v
 .chat-input textarea { flex: 1; resize: none; }
 .empty { color: var(--text-dim); font-size: 13px; }
 
-.plan-tracker { align-self: flex-start; max-width: 90%; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12px; }
-.plan-tracker-header { font-weight: 600; margin-bottom: 6px; color: var(--text-dim); text-transform: uppercase; letter-spacing: .03em; font-size: 11px; }
-.plan-tracker-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
-.plan-tracker-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.plan-tracker-name { font-family: monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Workflow panel — a "Plan" node forking into one lane per scene/sub-agent,
+   so parallel dispatch reads visually instead of needing narration. */
+.workflow-panel { margin: 0 0 24px; padding: 16px 18px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
+.wf-plan-node { display: flex; align-items: baseline; gap: 10px; font-weight: 600; font-size: 14px; margin-bottom: 14px; }
+.wf-plan-count { font-size: 12px; font-weight: 500; color: var(--text-dim); }
+
+.wf-fork { position: relative; padding-top: 18px; }
+.wf-fork::before { content: ''; position: absolute; top: 0; left: 0; right: 0; height: 1px; background: var(--border); }
+.wf-fork-lanes { display: flex; gap: 14px; flex-wrap: wrap; }
+
+.wf-lane { position: relative; flex: 1 1 200px; min-width: 200px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.wf-lane::before { content: ''; position: absolute; top: -18px; left: 50%; width: 1px; height: 18px; background: var(--border); }
+
+.wf-lane-head { all: unset; box-sizing: border-box; display: flex; justify-content: space-between; align-items: center; gap: 8px; cursor: pointer; width: 100%; }
+.wf-lane-name { font-family: monospace; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.wf-lane-bar { height: 4px; background: var(--border); border-radius: 2px; margin-top: 8px; overflow: hidden; }
+.wf-lane-bar-fill { height: 100%; background: var(--accent); transition: width .4s ease; }
+.wf-lane-generating .wf-lane-bar-fill, .wf-lane-rendering .wf-lane-bar-fill, .wf-lane-dispatched .wf-lane-bar-fill { background: var(--warn); }
+.wf-lane-done .wf-lane-bar-fill { background: var(--ok); }
+.wf-lane-failed .wf-lane-bar-fill { background: var(--err); }
+
+.wf-lane-generating .badge, .wf-lane-rendering .badge, .wf-lane-dispatched .badge { animation: wf-pulse 1.4s ease-in-out infinite; }
+@keyframes wf-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .5; } }
+
+.wf-lane-detail { margin-top: 8px; font-size: 11px; color: var(--text-dim); }
+.wf-lane-desc { margin-bottom: 4px; }
+.wf-lane-result { font-family: monospace; white-space: pre-wrap; word-break: break-word; }

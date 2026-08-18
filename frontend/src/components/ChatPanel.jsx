@@ -1,14 +1,36 @@
 import { useRef, useState } from 'react';
 import { api } from '../api';
-import PlanTrackerPanel, { extractPlanScenes } from './PlanTrackerPanel';
 
+function truncate(str, max) {
+  const s = String(str);
+  return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+// One line per step, the decision only — not the raw args/result blob.
+// declare_plan and task() carry long free-text descriptions the model wrote
+// for itself; those are noise here (the full description is one click away
+// in the workflow panel's lane drill-in), so they get special-cased down to
+// "what was decided" instead of dumped verbatim.
 function describeStep(step) {
   if (step.type === 'tool_call') {
-    const args = Object.entries(step.args || {}).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(', ');
+    if (step.tool === 'declare_plan') {
+      const names = (step.args?.scenes || []).map((s) => s.name);
+      return `→ declare_plan: ${names.length} scene${names.length === 1 ? '' : 's'} — ${names.join(', ')}`;
+    }
+    if (step.tool === 'task') {
+      const subagent = step.args?.subagent_type || 'agent';
+      const description = step.args?.description || '';
+      const named = description.match(/named\s+"([^"]+)"/i)?.[1];
+      const summary = named || truncate(description.split('\n')[0], 60);
+      return `→ task → ${subagent}: ${summary}`;
+    }
+    const args = Object.entries(step.args || {})
+      .map(([k, v]) => `${k}=${truncate(typeof v === 'string' ? v : JSON.stringify(v), 40)}`)
+      .join(', ');
     return `→ ${step.tool}(${args})`;
   }
   const result = typeof step.result === 'string' ? step.result : JSON.stringify(step.result);
-  return `✓ ${step.tool} → ${result.slice(0, 140)}${result.length > 140 ? '…' : ''}`;
+  return `✓ ${step.tool} → ${truncate(result, 100)}`;
 }
 
 function ProgressBubble({ steps }) {
@@ -27,7 +49,9 @@ function ProgressBubble({ steps }) {
   );
 }
 
-function ConfirmBubble({ action, steps, onDecide, busy }) {
+function ConfirmBubble({ actions, steps, onDecide, busy }) {
+  const list = actions || [];
+  const plural = list.length > 1;
   return (
     <div className="msg agent">
       {steps.length > 0 && (
@@ -38,11 +62,20 @@ function ConfirmBubble({ action, steps, onDecide, busy }) {
         </div>
       )}
       <div style={{ marginBottom: 8 }}>
-        <b>Approval needed:</b> {action.name}({Object.entries(action.args || {}).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(', ')})
+        <b>Approval needed{plural ? ` (${list.length} actions)` : ''}:</b>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 2, marginTop: 4, fontFamily: 'monospace', fontSize: 12 }}>
+          {list.map((action, i) => (
+            <div key={i}>
+              {action.name}({Object.entries(action.args || {}).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(', ')})
+            </div>
+          ))}
+        </div>
       </div>
+      {/* One decision here applies to every listed action (approve-all / reject-all) — */}
+      {/* per-action decisions aren't supported yet. */}
       <div style={{ display: 'flex', gap: 8 }}>
         <button disabled={busy} onClick={() => onDecide('approve')} style={{ padding: '4px 10px', fontSize: 12 }}>
-          Approve
+          {plural ? 'Approve all' : 'Approve'}
         </button>
         <button
           className="secondary"
@@ -50,14 +83,14 @@ function ConfirmBubble({ action, steps, onDecide, busy }) {
           onClick={() => onDecide('reject')}
           style={{ padding: '4px 10px', fontSize: 12 }}
         >
-          Reject
+          {plural ? 'Reject all' : 'Reject'}
         </button>
       </div>
     </div>
   );
 }
 
-export default function ChatPanel({ lockedScene, onUnlock, onResult, scenes }) {
+export default function ChatPanel({ lockedScene, onUnlock, onResult, onStepsUpdate, scenes }) {
   const [log, setLog] = useState([]);
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
@@ -71,22 +104,45 @@ export default function ChatPanel({ lockedScene, onUnlock, onResult, scenes }) {
     setLog((l) => l.map((m, i) => (i === index ? entry : m)));
   }
 
-  async function pollJob(jobId, index) {
-    const job = await api.getChatJob(jobId);
+  async function pollJob(jobId, index, retriesLeft = 5) {
+    let job;
+    try {
+      job = await api.getChatJob(jobId);
+    } catch (err) {
+      // A transient blip (dev-server proxy hiccup, backend mid-restart) should
+      // not permanently wedge the chat — without this, busy never resets and
+      // Send stays disabled forever even though the job may have finished.
+      if (retriesLeft > 0) {
+        setTimeout(() => pollJob(jobId, index, retriesLeft - 1), 1500);
+        return;
+      }
+      updateEntry(index, {
+        who: 'agent',
+        kind: 'text',
+        text: `Lost connection to the backend while checking this job's status: ${err.message || err}`,
+        steps: [],
+      });
+      setBusy(false);
+      scrollToEnd();
+      return;
+    }
     if (job.status === 'running') {
       updateEntry(index, { who: 'agent', kind: 'progress', steps: job.steps || [] });
+      onStepsUpdate?.(job.steps);
       onResult(); // a tool call may have just flipped a scene to generating/rendering — refresh the grid now, don't wait for this turn to finish
       setTimeout(() => pollJob(jobId, index), 1500);
       return;
     }
     if (job.status === 'waiting_confirmation') {
-      updateEntry(index, { who: 'agent', kind: 'confirm', jobId, action: job.pending_action, steps: job.steps || [] });
+      updateEntry(index, { who: 'agent', kind: 'confirm', jobId, actions: job.pending_actions, steps: job.steps || [] });
+      onStepsUpdate?.(job.steps);
       setBusy(false);
       scrollToEnd();
       onResult();
       return;
     }
     updateEntry(index, { who: 'agent', kind: 'text', text: job.reply, steps: job.steps || [] });
+    onStepsUpdate?.(job.steps);
     setBusy(false);
     onResult();
     scrollToEnd();
@@ -100,7 +156,17 @@ export default function ChatPanel({ lockedScene, onUnlock, onResult, scenes }) {
 
   async function send() {
     const raw = text.trim();
-    if (!raw || busy) return;
+    if (!raw) return;
+    if (raw === '/clean') {
+      // Local-only: clears this chat log's visible history. Doesn't touch
+      // scenes/sequences, and doesn't affect the workflow panel above the
+      // grid — that's deliberately persistent past a chat clear (see
+      // App.jsx's planSteps).
+      setLog([]);
+      setText('');
+      return;
+    }
+    if (busy) return;
     const message = lockedScene ? `[scene: ${lockedScene}] ${raw}` : raw;
     setText('');
     setBusy(true);
@@ -138,38 +204,26 @@ export default function ChatPanel({ lockedScene, onUnlock, onResult, scenes }) {
           <div className="empty">
             Try: "merge intro and outro", "create a scene about X then merge it with outro",
             "edit the intro scene to use a red circle", "delete the intro scene". Destructive
-            actions ask for approval before running.
+            actions ask for approval before running. Type "/clean" to clear this chat.
           </div>
         ) : (
           log.map((m, i) => {
             if (m.who === 'user') return <div className="msg user" key={i}>{m.text}</div>;
 
-            const planScenes = extractPlanScenes(m.steps);
-            const tracker = planScenes && <PlanTrackerPanel key={`${i}-plan`} planScenes={planScenes} scenes={scenes} />;
-
-            if (m.kind === 'progress')
-              return (
-                <div key={i} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <ProgressBubble steps={m.steps} />
-                  {tracker}
-                </div>
-              );
+            if (m.kind === 'progress') return <ProgressBubble key={i} steps={m.steps} />;
             if (m.kind === 'confirm')
               return (
-                <div key={i} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <ConfirmBubble
-                    action={m.action}
-                    steps={m.steps}
-                    busy={busy}
-                    onDecide={(decision) => decide(m.jobId, i, decision)}
-                  />
-                  {tracker}
-                </div>
+                <ConfirmBubble
+                  key={i}
+                  actions={m.actions}
+                  steps={m.steps}
+                  busy={busy}
+                  onDecide={(decision) => decide(m.jobId, i, decision)}
+                />
               );
             return (
-              <div key={i} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <div className="msg agent">{m.text}</div>
-                {tracker}
+              <div key={i} className="msg agent">
+                {m.text}
               </div>
             );
           })

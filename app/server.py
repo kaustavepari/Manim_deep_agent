@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import uuid
+from pathlib import Path
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -30,6 +32,7 @@ app.add_middleware(
 def _reconcile_on_startup() -> None:
     scene_manager.reconcile_interrupted()
     merge.reconcile_interrupted()
+    _reconcile_chat_jobs_on_startup()
 
 
 @app.on_event("shutdown")
@@ -307,7 +310,55 @@ Multi-scene plans (parallel generation):
 # doesn't round-trip through the checkpointer, breaking the follow-up call.
 _chat_checkpointer = InMemorySaver()
 _chat_agent = None
-_chat_jobs: dict[str, dict] = {}
+
+# Chat job status/steps/reply, persisted to disk so a server restart (e.g.
+# uvicorn --reload picking up a scene.py the agent just wrote) doesn't leave
+# the frontend polling a job id that 404s forever. Note this only persists
+# what the frontend reads back — the LangGraph checkpointer above (the actual
+# conversation/graph state a paused or in-flight turn needs to resume) is
+# still in-memory and does NOT survive a restart; see
+# `_reconcile_chat_jobs_on_startup` below for how a job caught mid-flight by
+# a restart is handled instead of resumed.
+_CHAT_JOBS_FILE = Path(__file__).resolve().parent.parent / "project" / "chat_jobs.json"
+
+
+def _load_chat_jobs() -> dict:
+    if not _CHAT_JOBS_FILE.exists():
+        return {}
+    try:
+        return json.loads(_CHAT_JOBS_FILE.read_text())
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _save_chat_jobs() -> None:
+    _CHAT_JOBS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _CHAT_JOBS_FILE.write_text(json.dumps(_chat_jobs, indent=2, default=str))
+
+
+def _set_job(job_id: str, **fields) -> None:
+    _chat_jobs[job_id] = {**_chat_jobs.get(job_id, {}), **fields}
+    _save_chat_jobs()
+
+
+_chat_jobs: dict[str, dict] = _load_chat_jobs()
+
+
+def _reconcile_chat_jobs_on_startup() -> None:
+    """A job left `running`/`waiting_confirmation` in the persisted file was
+    caught mid-flight by a process restart — its checkpointer state is gone,
+    so it can never actually resume. Mirrors scene_manager.reconcile_interrupted()
+    / merge.reconcile_interrupted() below: mark it as a plain, visible error
+    instead of leaving the frontend polling a job that will never move again."""
+    changed = False
+    for job_id, job in _chat_jobs.items():
+        if job.get("status") in ("running", "waiting_confirmation"):
+            job["status"] = "error"
+            job["reply"] = "Interrupted by a server restart before this turn finished."
+            job["pending_actions"] = None
+            changed = True
+    if changed:
+        _save_chat_jobs()
 
 
 def _get_chat_agent():
@@ -345,27 +396,28 @@ def _continue_chat_job(job_id: str, input_, config: dict) -> None:
         last_chunk = {}
         for chunk in agent.stream(input_, config=config, stream_mode="values"):
             last_chunk = chunk
-            _chat_jobs[job_id] = {
-                **_chat_jobs[job_id],
-                "status": "running",
-                "steps": _extract_steps(chunk.get("messages", [])),
-            }
+            _set_job(job_id, status="running", steps=_extract_steps(chunk.get("messages", [])))
 
         interrupt = last_chunk.get("__interrupt__")
         if interrupt:
-            action = interrupt[0].value["action_requests"][0]
-            _chat_jobs[job_id] = {**_chat_jobs[job_id], "status": "waiting_confirmation", "pending_action": action}
+            # The agent may batch several destructive tool calls into one turn
+            # (e.g. deleting 3 scenes at once) — interrupt_on pauses ALL of
+            # them together and expects one decision back per action, in the
+            # same order. Surface the whole list so confirm_chat_job can
+            # resume with a matching decision per action instead of just one.
+            actions = interrupt[0].value["action_requests"]
+            _set_job(job_id, status="waiting_confirmation", pending_actions=actions)
         else:
             reply = last_chunk["messages"][-1].content
-            _chat_jobs[job_id] = {**_chat_jobs[job_id], "status": "done", "reply": reply}
+            _set_job(job_id, status="done", reply=reply)
     except Exception as e:
-        _chat_jobs[job_id] = {**_chat_jobs.get(job_id, {}), "status": "error", "reply": f"agent error: {e}"}
+        _set_job(job_id, status="error", reply=f"agent error: {e}")
 
 
 @app.post("/chat")
 def post_chat(req: ChatRequest, background_tasks: BackgroundTasks):
     job_id = str(uuid.uuid4())
-    _chat_jobs[job_id] = {"status": "running", "reply": None, "steps": [], "pending_action": None}
+    _set_job(job_id, status="running", reply=None, steps=[], pending_actions=None)
     config = {"configurable": {"thread_id": job_id}}
     background_tasks.add_task(
         _continue_chat_job, job_id, {"messages": [{"role": "user", "content": req.message}]}, config
@@ -393,8 +445,15 @@ def confirm_chat_job(job_id: str, req: ChatConfirmRequest, background_tasks: Bac
     if req.decision == "reject" and req.message:
         decision["message"] = req.message
 
+    # One decision is required per hanging tool call, in the same order they
+    # were requested (see _continue_chat_job) — a single UI action here
+    # applies that same decision (approve-all / reject-all) to every pending
+    # action in the batch, so the count always matches what the graph expects.
+    pending_count = len(job.get("pending_actions") or [])
+    decisions = [decision] * max(pending_count, 1)
+
     config = {"configurable": {"thread_id": job_id}}
-    _chat_jobs[job_id] = {**job, "status": "running", "pending_action": None}
-    background_tasks.add_task(_continue_chat_job, job_id, Command(resume={"decisions": [decision]}), config)
+    _set_job(job_id, status="running", pending_actions=None)
+    background_tasks.add_task(_continue_chat_job, job_id, Command(resume={"decisions": decisions}), config)
     return {"status": "running"}
 

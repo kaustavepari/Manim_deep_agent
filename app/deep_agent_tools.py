@@ -70,7 +70,7 @@ def render_scene(name: str) -> dict:
 @tool
 def delete_scene(name: str) -> str:
     """Permanently delete a scene and its render."""
-    if not scene_manager.scene_exists(name):
+    if not scene_manager.scene_dir_exists(name):
         return f"error: no scene named {name!r}"
     scene_manager.delete_scene(name)
     return f"deleted {name!r}"
